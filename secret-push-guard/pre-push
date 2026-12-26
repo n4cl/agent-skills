@@ -1,0 +1,96 @@
+#!/bin/sh
+# push するコミットを gitleaks で調べ、キーやパスワードがあれば push を止める。
+# 検査できなかったときも、調べずに通すことはせず止める。
+#
+# git が渡すもの: $1 = リモート名、$2 = URL、
+# 標準入力 = 「ローカルの ref、その ID、リモートの ref、その ID」の行
+
+set -u
+
+remote=${1:-}
+
+# 見つけたときの終了コード。gitleaks 自体のエラー（1）と区別する。
+LEAK=10
+
+say() { printf '%s\n' "$*" >&2; }
+
+stop() {
+  say ""
+  say "push を止めました: $*"
+  exit 1
+}
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  stop "gitleaks が見つからないため、検査できません。
+  Mac なら brew install gitleaks で入ります。"
+fi
+
+# gitleaks は git log の出力を読む。利用者の git 設定で書式が変わると
+# 読み落とすので、書式を固定する。
+#   --remerge-diff  マージのときに手で書き足した内容も調べる
+#   --text          バイナリ扱いのファイルも調べる
+LOG_FORMAT="--pretty=medium --date=default --no-color --no-show-signature \
+--no-notes --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ \
+--full-history --remerge-diff --text"
+LOG_FORMAT=$(printf '%s' "$LOG_FORMAT" | tr -s ' ')
+
+# 結果を判定する。$1 = 終了コード、$2 = 調べた対象
+judge() {
+  case $1 in
+    0) ;;
+    "$LEAK") found=1 ;;
+    *) stop "$2の検査が途中で失敗しました（終了コード $1）。" ;;
+  esac
+}
+
+found=0
+
+while read -r local_ref local_id remote_ref remote_id; do
+  # ID がすべて 0 なら、リモートのブランチを消すだけの push
+  case $local_id in *[!0]*) ;; *) continue ;; esac
+
+  # 送り先にまだないコミットだけを調べる。
+  range="$local_id --not"
+  if [ -n "$remote" ] && git remote | grep -Fqx -- "$remote"; then
+    range="$range --remotes=$remote"
+  fi
+  case $remote_id in
+    *[!0]*)
+      if git cat-file -e "$remote_id^{commit}" 2>/dev/null; then
+        range="$range $remote_id"
+      fi
+      ;;
+  esac
+
+  # shellcheck disable=SC2086 # range は空白で区切って渡す
+  count=$(git rev-list --count $range) || stop "$local_ref のコミットを読めません。"
+
+  if [ "$count" -gt 0 ]; then
+    say "gitleaks: $local_ref の新しいコミット $count 件を検査します"
+    gitleaks git --no-banner --no-color --log-level=warn --redact --verbose \
+      --exit-code="$LEAK" --log-opts="$LOG_FORMAT $range" . >&2 </dev/null
+    judge $? "ファイル"
+  fi
+
+  # gitleaks git はコミットメッセージを見ないので、別に渡して調べる。
+  {
+    # shellcheck disable=SC2086
+    git log --no-color --no-show-signature --no-notes --format='%B' $range
+    if [ "$(git cat-file -t "$local_id")" = tag ]; then
+      git cat-file tag "$local_id"
+    fi
+  } | gitleaks stdin --no-banner --no-color --log-level=warn --redact --verbose \
+    --exit-code="$LEAK" >&2
+  code=$?
+  [ "$code" -eq "$LEAK" ] && say "↑ コミットメッセージ（またはタグの説明）にあります"
+  judge "$code" "コミットメッセージ"
+done
+
+if [ "$found" -ne 0 ]; then
+  stop "キーやパスワードらしいものが見つかりました（値は REDACTED と伏せています）。
+  本物なら  コミットから取り除いてください。後のコミットで消しても、履歴に残ります。
+  誤検知なら その行の末尾に gitleaks:allow と書くか、上の Fingerprint を
+            .gitleaksignore に書いてください。"
+fi
+
+exit 0
